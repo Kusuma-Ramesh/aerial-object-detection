@@ -1,0 +1,7 @@
+split,class,images
+train,bird,1414
+train,drone,1248
+valid,bird,217
+valid,drone,225
+test,bird,121
+test,drone,94

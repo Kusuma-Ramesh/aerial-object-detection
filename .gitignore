@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.idea/
+.ipynb_checkpoints/
+data/*
+!data/.gitkeep
+runs/*
+!runs/.gitkeep
+*.pt
+*.keras
+*.h5
+.DS_Store

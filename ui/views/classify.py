@@ -256,6 +256,7 @@ def render() -> None:
             st.session_state["scan_log"] = []
             st.rerun()
 
+    
     col_in, col_out = st.columns([1, 1.7], gap="large")
     with col_in:
         C.section("Input feed", "Upload, capture or pick a sample")
@@ -301,3 +302,4 @@ def render() -> None:
         if st.button("Clear session log"):
             st.session_state["scan_log"] = []
             st.rerun()
+

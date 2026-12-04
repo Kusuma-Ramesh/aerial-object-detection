@@ -87,24 +87,174 @@ def _render_result(clf, name: str, img: Image.Image, threshold: float, explain: 
             "p_drone": round(res["p_drone"], 4), "status": "uncertain" if res["confidence"] < UNCERTAIN_BELOW else "confident", "latency_ms": round(res["latency_ms"], 1)}
 
 
+
 def render() -> None:
     meta = D.best_meta()
-    C.hero("Aerial Object <br>Intelligence",
-           "Distinguish birds from drones in real-world aerial imagery with a deep-learning classifier - "
-           "built for airspace security, wildlife protection and airport safety.",
-           ["Custom CNN", "Transfer learning", "Explainable AI", "Real-time inference"])
+
+    C.hero(
+        "Aerial Object <br>Intelligence",
+        "Distinguish birds from drones in real-world aerial imagery with a deep-learning classifier - "
+        "built for airspace security, wildlife protection and airport safety.",
+        ["Custom CNN", "Transfer learning", "Explainable AI", "Real-time inference"]
+    )
+
     _kpis(meta)
 
-    clf, err = D.get_classifier()
-    if clf is None:
-        if err == "no_model":
-            C.empty_state("🛰️", "No trained model yet",
-                          "Train the models once and the best one is promoted automatically. "
-                          "Run this in the PyCharm terminal (add --quick for a 1-epoch smoke test):",
-                          ["python setup_data.py <path-to-dataset.zip>", "python run_pipeline.py"])
+    col_in, col_out = st.columns([1, 1.7], gap="large")
+
+    # Step 1: Collect images without loading TensorFlow.
+    with col_in:
+        C.section("Input feed", "Upload, capture or pick a sample")
+
+        images = _gather_inputs()
+
+        C.section("Controls")
+
+        threshold = st.slider(
+            "Drone alert threshold",
+            0.05, 0.95, 0.50, 0.05,
+            help="Lower = more sensitive to drones (more false alarms)."
+        )
+
+        explain = st.toggle(
+            "Explain prediction (occlusion heatmap)",
+            value=False
+        )
+
+    # Step 2: Load the trained model only when images are available.
+    with col_out:
+        C.section(
+            "Analysis",
+            "Model verdict, confidence and class probabilities"
+        )
+
+        if not images:
+            C.empty_state(
+                "📡",
+                "Awaiting imagery",
+                "Provide an image on the left to run the classifier."
+            )
+
         else:
-            st.error(err)
-        return
+            # TensorFlow and the trained model load only when needed.
+            with st.spinner("Loading classification model..."):
+                clf, err = D.get_classifier()
+
+            if clf is None:
+                if err == "no_model":
+                    C.empty_state(
+                        "🛰️",
+                        "No trained model yet",
+                        "Train the models once and the best one is promoted automatically.",
+                        [
+                            "python setup_data.py <path-to-dataset.zip>",
+                            "python run_pipeline.py"
+                        ]
+                    )
+                else:
+                    st.error(f"Classifier loading failed: {err}")
+
+            else:
+                # Step 3: Run predictions.
+                rows = []
+
+                if len(images) == 1:
+                    rows.append(
+                        _render_result(
+                            clf,
+                            images[0][0],
+                            images[0][1],
+                            threshold,
+                            explain
+                        )
+                    )
+
+                else:
+                    tabs = st.tabs([
+                        f"{i + 1}. {name[:18]}"
+                        for i, (name, _) in enumerate(images)
+                    ])
+
+                    for tab, (name, img) in zip(tabs, images):
+                        with tab:
+                            rows.append(
+                                _render_result(
+                                    clf,
+                                    name,
+                                    img,
+                                    threshold,
+                                    explain
+                                )
+                            )
+
+                # Step 4: Prepare prediction results.
+                df = pd.DataFrame(rows)
+
+                log = D.history_log()
+
+                for result in rows:
+                    if not any(
+                        item["file"] == result["file"]
+                        and item["p_drone"] == result["p_drone"]
+                        for item in log[-30:]
+                    ):
+                        log.append({
+                            **result,
+                            "time": time.strftime("%H:%M:%S")
+                        })
+
+                # Step 5: Display batch results and download option.
+                if len(rows) > 1:
+                    C.section("Batch summary")
+                    st.dataframe(
+                        df,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                st.download_button(
+                    "Download results (CSV)",
+                    df.to_csv(index=False).encode(),
+                    "predictions.csv",
+                    "text/csv"
+                )
+
+    # Step 6: Session analytics.
+    log = D.history_log()
+
+    if log:
+        C.section(
+            "Session analytics",
+            "Everything scanned during this session"
+        )
+
+        a, b = st.columns([1, 2], gap="large")
+
+        counts = pd.Series(
+            [item["prediction"] for item in log]
+        ).value_counts()
+
+        a.plotly_chart(
+            charts.donut(
+                list(counts.index),
+                list(counts.values),
+                [charts.COLORS[i] for i in counts.index],
+                height=260
+            ),
+            use_container_width=True,
+            key="session_donut"
+        )
+
+        b.dataframe(
+            pd.DataFrame(log[::-1]),
+            use_container_width=True,
+            hide_index=True,
+            height=260
+        )
+
+        if st.button("Clear session log"):
+            st.session_state["scan_log"] = []
+            st.rerun()
 
     col_in, col_out = st.columns([1, 1.7], gap="large")
     with col_in:

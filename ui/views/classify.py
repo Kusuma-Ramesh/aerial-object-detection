@@ -3,17 +3,18 @@ from __future__ import annotations
 
 import random
 import time
+import hashlib
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from src import config, data_pipeline as dp
 from src.utils import overlay_heatmap
 from ui import charts, components as C, data as D
 
-UNCERTAIN_BELOW = 0.65      # confidence under this => "Uncertain" instead of a hard verdict
+UNCERTAIN_BELOW = 0.65
 
 
 def _kpis(meta) -> None:
@@ -25,67 +26,191 @@ def _kpis(meta) -> None:
             ("Latency", f"{meta['latency_ms']:.0f} ms", "per image (batch inference)", "var(--amber)"),
         ])
     else:
-        C.kpi_row([("Active model", "-", "train a model first"), ("Test accuracy", "-", ""),
-                   ("F1 score", "-", ""), ("Latency", "-", "")])
+        C.kpi_row([
+            ("Active model", "-", "train a model first"),
+            ("Test accuracy", "-", ""),
+            ("F1 score", "-", ""),
+            ("Latency", "-", ""),
+        ])
+
+
+def _read_pil_image(file_obj, display_name: str):
+    """Read an uploaded image safely and detach it from the upload stream."""
+    try:
+        return Image.open(file_obj).convert("RGB").copy()
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        st.warning(f"Could not read image '{display_name}': {exc}")
+        return None
 
 
 def _gather_inputs() -> list[tuple[str, Image.Image]]:
-    source = st.radio("Input source", ["Upload", "Camera", "Dataset sample"], horizontal=True,
-                      label_visibility="collapsed")
+    """Collect images from upload, camera, dataset, or demo-sample fallback."""
+    source = st.radio(
+        "Input source",
+        ["Upload", "Camera", "Dataset sample"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="classify_input_source",
+    )
+
     items: list[tuple[str, Image.Image]] = []
+
     if source == "Upload":
-        files = st.file_uploader("Drop aerial images here", type=["jpg", "jpeg", "png", "webp"],
-                                 accept_multiple_files=True, label_visibility="collapsed")
-        for f in (files or [])[:12]:
-            items.append((f.name, Image.open(f).convert("RGB")))
-        if not files:
+        uploaded_files = st.file_uploader(
+            "Drop aerial images here",
+            type=["jpg", "jpeg", "png", "webp"],
+            accept_multiple_files=True,
+            label_visibility="collapsed",
+            key="classify_upload_files",
+        )
+        for uploaded_file in (uploaded_files or [])[:12]:
+            image = _read_pil_image(uploaded_file, uploaded_file.name)
+            if image is not None:
+                items.append((uploaded_file.name, image))
+
+        if not uploaded_files:
             st.caption("Drop one or many images - JPG / PNG / WEBP. Results appear instantly.")
+
     elif source == "Camera":
-        shot = st.camera_input("Capture", label_visibility="collapsed")
-        if shot:
-            items.append(("camera_capture.jpg", Image.open(shot).convert("RGB")))
+        shot = st.camera_input(
+            "Capture",
+            label_visibility="collapsed",
+            key="classify_camera_capture",
+        )
+        if shot is not None:
+            image = _read_pil_image(shot, "camera_capture.jpg")
+            if image is not None:
+                items.append(("camera_capture.jpg", image))
+
     else:
-        root = config.resolve_classification_dir()
-        if root is None:
-            st.info("Dataset not found in ./data - see the Dataset Explorer page for setup.")
+        # Prefer the complete test split when present; otherwise use demo_samples/.
+        dataset_root = config.resolve_classification_dir()
+        if dataset_root is not None:
+            sample_root = Path(dataset_root) / "test"
+            sample_description = "classification test split"
         else:
-            c1, c2 = st.columns([1, 1])
-            cls = c1.selectbox("Class", ["any", *config.CLASS_NAMES])
-            if c2.button("Random test image", use_container_width=True) or "sample_path" not in st.session_state:
-                pool = [(c, p) for c in (config.CLASS_NAMES if cls == "any" else [cls])
-                        for p in dp.list_images(root / "test" / c)]
-                if pool:
-                    st.session_state["sample_path"] = str(random.choice(pool)[1])
-            p = st.session_state.get("sample_path")
-            if p and Path(p).exists():
-                items.append((f"{Path(p).parent.name}/{Path(p).name}", Image.open(p).convert("RGB")))
+            sample_root = config.ROOT / "demo_samples"
+            sample_description = "demo_samples/"
+
+        if sample_root.is_dir():
+            class_col, button_col = st.columns([1, 1])
+            selected_class = class_col.selectbox(
+                "Class",
+                ["any", *config.CLASS_NAMES],
+                key="classify_sample_class",
+            )
+            classes = config.CLASS_NAMES if selected_class == "any" else [selected_class]
+
+            pool = [
+                (class_name, image_path)
+                for class_name in classes
+                for image_path in dp.list_images(sample_root / class_name)
+            ]
+
+            sample_key = f"classify_sample_path_{selected_class}"
+            choose_random = button_col.button(
+                "Random test image",
+                use_container_width=True,
+                key="classify_random_sample",
+            )
+
+            if choose_random:
+                st.session_state.pop(sample_key, None)
+
+            if pool and sample_key not in st.session_state:
+                st.session_state[sample_key] = str(random.choice(pool)[1])
+
+            selected_path = st.session_state.get(sample_key)
+            if selected_path and Path(selected_path).is_file():
+                image_path = Path(selected_path)
+                image = _read_pil_image(image_path, image_path.name)
+                if image is not None:
+                    items.append((f"{image_path.parent.name}/{image_path.name}", image))
+            elif not pool:
+                st.info(f"No images found for {selected_class} in {sample_description}.")
+        else:
+            st.info(
+                "The full classification dataset is not stored in the cloud app. "
+                "You can still test a sample image here, or add files under "
+                "demo_samples/bird/ and demo_samples/drone/ in the GitHub repository."
+            )
+            sample_upload = st.file_uploader(
+                "Choose a sample image",
+                type=["jpg", "jpeg", "png", "webp"],
+                accept_multiple_files=False,
+                key="classify_sample_fallback_upload",
+            )
+            if sample_upload is not None:
+                image = _read_pil_image(sample_upload, sample_upload.name)
+                if image is not None:
+                    items.append((sample_upload.name, image))
+
     return items
 
 
-def _render_result(clf, name: str, img: Image.Image, threshold: float, explain: bool) -> dict:
-    res = clf.predict(img, threshold)
+def _render_result(
+    clf,
+    name: str,
+    img: Image.Image,
+    threshold: float,
+    explain: bool,
+    widget_id: str,
+) -> dict | None:
+    """Run one prediction and show a visible diagnostic instead of crashing the page."""
+    try:
+        res = clf.predict(img, threshold)
+    except Exception as exc:
+        st.error(f"Prediction failed for '{name}'.")
+        with st.expander("Technical error details", expanded=True):
+            st.exception(exc)
+        return None
+
     left, right = st.columns([1.15, 1], gap="large")
     with left:
         if explain:
-            with st.spinner("Computing occlusion heatmap..."):
-                heat = clf.explain(img)
-            t1, t2 = st.tabs(["Original", "Explainability"])
-            t1.image(img, use_container_width=True)
-            t2.image(overlay_heatmap(img, heat), use_container_width=True,
-                     caption="Bright regions drive the decision (occlusion sensitivity)")
+            try:
+                with st.spinner("Computing occlusion heatmap..."):
+                    heat = clf.explain(img)
+                tab_original, tab_explain = st.tabs(["Original", "Explainability"])
+                tab_original.image(img, use_container_width=True)
+                tab_explain.image(
+                    overlay_heatmap(img, heat),
+                    use_container_width=True,
+                    caption="Bright regions drive the decision (occlusion sensitivity)",
+                )
+            except Exception as exc:
+                st.image(img, use_container_width=True)
+                st.warning(f"Prediction succeeded, but explainability could not be generated: {exc}")
         else:
             st.image(img, use_container_width=True)
+
         st.caption(f"{name} - {img.width}x{img.height}px")
+
     with right:
         uncertain = res["confidence"] < UNCERTAIN_BELOW
-        C.verdict_card(res["label"], res["confidence"], res["latency_ms"], threshold, uncertain)
-        st.plotly_chart(charts.gauge(res["p_drone"], threshold), use_container_width=True,
-                        key=f"g_{name}_{id(img)}")
+        C.verdict_card(
+            res["label"],
+            res["confidence"],
+            res["latency_ms"],
+            threshold,
+            uncertain,
+        )
+        st.plotly_chart(
+            charts.gauge(res["p_drone"], threshold),
+            use_container_width=True,
+            key=f"classify_gauge_{widget_id}",
+        )
         C.confidence_bar("Bird", res["p_bird"], "#34D399", "#22D3EE")
         C.confidence_bar("Drone", res["p_drone"], "#F43F5E", "#F59E0B")
-    return {"file": name, "prediction": res["label"], "confidence": round(res["confidence"], 4),
-            "p_drone": round(res["p_drone"], 4), "status": "uncertain" if res["confidence"] < UNCERTAIN_BELOW else "confident", "latency_ms": round(res["latency_ms"], 1)}
 
+    return {
+        "file": name,
+        "prediction": res["label"],
+        "confidence": round(res["confidence"], 4),
+        "p_drone": round(res["p_drone"], 4),
+        "status": "uncertain" if uncertain else "confident",
+        "latency_ms": round(res["latency_ms"], 1),
+    }
 
 
 def render() -> None:
@@ -95,163 +220,139 @@ def render() -> None:
         "Aerial Object <br>Intelligence",
         "Distinguish birds from drones in real-world aerial imagery with a deep-learning classifier - "
         "built for airspace security, wildlife protection and airport safety.",
-        ["Custom CNN", "Transfer learning", "Explainable AI", "Real-time inference"]
+        ["Custom CNN", "Transfer learning", "Explainable AI", "Real-time inference"],
     )
-
     _kpis(meta)
 
     col_in, col_out = st.columns([1, 1.7], gap="large")
 
-    # Step 1: Collect images without loading TensorFlow.
     with col_in:
         C.section("Input feed", "Upload, capture or pick a sample")
-
         images = _gather_inputs()
 
         C.section("Controls")
-
         threshold = st.slider(
             "Drone alert threshold",
-            0.05, 0.95, 0.50, 0.05,
-            help="Lower = more sensitive to drones (more false alarms)."
+            0.05,
+            0.95,
+            0.50,
+            0.05,
+            help="Lower = more sensitive to drones (more false alarms).",
+            key="classify_drone_threshold",
         )
-
         explain = st.toggle(
             "Explain prediction (occlusion heatmap)",
-            value=False
+            value=False,
+            key="classify_explain_prediction",
         )
 
-    # Step 2: Load the trained model only when images are available.
     with col_out:
-        C.section(
-            "Analysis",
-            "Model verdict, confidence and class probabilities"
-        )
+        C.section("Analysis", "Model verdict, confidence and class probabilities")
 
         if not images:
             C.empty_state(
                 "📡",
                 "Awaiting imagery",
-                "Provide an image on the left to run the classifier."
+                "Upload an image, capture one, or select a dataset sample to begin.",
             )
-
         else:
-            # TensorFlow and the trained model load only when needed.
+            # Import and load TensorFlow only after the user supplies an image.
             with st.spinner("Loading classification model..."):
-                clf, err = D.get_classifier()
+                clf, error_message = D.get_classifier()
 
             if clf is None:
-                if err == "no_model":
+                if error_message == "no_model":
                     C.empty_state(
                         "🛰️",
-                        "No trained model yet",
-                        "Train the models once and the best one is promoted automatically.",
-                        [
-                            "python setup_data.py <path-to-dataset.zip>",
-                            "python run_pipeline.py"
-                        ]
+                        "No trained model found",
+                        "The trained model file is missing from the repository.",
+                        ["Expected file: models/best_model.keras"],
                     )
                 else:
-                    st.error(f"Classifier loading failed: {err}")
-
+                    st.error("The classification model could not be loaded.")
+                    st.code(str(error_message))
             else:
-                # Step 3: Run predictions.
-                rows = []
+                results = []
+                for index, (image_name, image) in enumerate(images):
+                    widget_id = hashlib.sha1(
+                        f"{index}:{image_name}".encode("utf-8")
+                    ).hexdigest()[:12]
 
-                if len(images) == 1:
-                    rows.append(
-                        _render_result(
-                            clf,
-                            images[0][0],
-                            images[0][1],
-                            threshold,
-                            explain
-                        )
-                    )
-
-                else:
-                    tabs = st.tabs([
-                        f"{i + 1}. {name[:18]}"
-                        for i, (name, _) in enumerate(images)
-                    ])
-
-                    for tab, (name, img) in zip(tabs, images):
-                        with tab:
-                            rows.append(
-                                _render_result(
-                                    clf,
-                                    name,
-                                    img,
-                                    threshold,
-                                    explain
-                                )
+                    if len(images) > 1:
+                        tab_label = f"{index + 1}. {image_name[:18]}"
+                        # Each tab has a distinct label, even if files share names.
+                        with st.container():
+                            st.markdown(f"**{tab_label}**")
+                            result = _render_result(
+                                clf, image_name, image, threshold, explain, widget_id
                             )
+                    else:
+                        result = _render_result(
+                            clf, image_name, image, threshold, explain, widget_id
+                        )
 
-                # Step 4: Prepare prediction results.
-                df = pd.DataFrame(rows)
+                    if result is not None:
+                        results.append(result)
 
-                log = D.history_log()
+                if results:
+                    results_df = pd.DataFrame(results)
 
-                for result in rows:
-                    if not any(
-                        item["file"] == result["file"]
-                        and item["p_drone"] == result["p_drone"]
-                        for item in log[-30:]
-                    ):
-                        log.append({
-                            **result,
-                            "time": time.strftime("%H:%M:%S")
-                        })
+                    session_log = D.history_log()
+                    for result in results:
+                        duplicate = any(
+                            old.get("file") == result["file"]
+                            and old.get("p_drone") == result["p_drone"]
+                            for old in session_log[-30:]
+                        )
+                        if not duplicate:
+                            session_log.append({
+                                **result,
+                                "time": time.strftime("%H:%M:%S"),
+                            })
 
-                # Step 5: Display batch results and download option.
-                if len(rows) > 1:
-                    C.section("Batch summary")
-                    st.dataframe(
-                        df,
-                        use_container_width=True,
-                        hide_index=True
+                    if len(results) > 1:
+                        C.section("Batch summary")
+                        st.dataframe(
+                            results_df,
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                    st.download_button(
+                        "Download results (CSV)",
+                        results_df.to_csv(index=False).encode("utf-8"),
+                        "predictions.csv",
+                        "text/csv",
+                        key="classify_download_predictions",
                     )
+                else:
+                    st.warning("No image could be classified. Check the technical error details above.")
 
-                st.download_button(
-                    "Download results (CSV)",
-                    df.to_csv(index=False).encode(),
-                    "predictions.csv",
-                    "text/csv"
-                )
-
-    # Step 6: Session analytics.
-    log = D.history_log()
-
-    if log:
-        C.section(
-            "Session analytics",
-            "Everything scanned during this session"
-        )
-
-        a, b = st.columns([1, 2], gap="large")
-
+    session_log = D.history_log()
+    if session_log:
+        C.section("Session analytics", "Everything scanned during this session")
+        chart_col, table_col = st.columns([1, 2], gap="large")
         counts = pd.Series(
-            [item["prediction"] for item in log]
+            [entry["prediction"] for entry in session_log]
         ).value_counts()
 
-        a.plotly_chart(
+        chart_col.plotly_chart(
             charts.donut(
                 list(counts.index),
                 list(counts.values),
-                [charts.COLORS[i] for i in counts.index],
-                height=260
+                [charts.COLORS[label] for label in counts.index],
+                height=260,
             ),
             use_container_width=True,
-            key="session_donut"
+            key="classify_session_donut",
         )
-
-        b.dataframe(
-            pd.DataFrame(log[::-1]),
+        table_col.dataframe(
+            pd.DataFrame(session_log[::-1]),
             use_container_width=True,
             hide_index=True,
-            height=260
+            height=260,
         )
 
-        if st.button("Clear session log"):
+        if st.button("Clear session log", key="classify_clear_session_log"):
             st.session_state["scan_log"] = []
             st.rerun()

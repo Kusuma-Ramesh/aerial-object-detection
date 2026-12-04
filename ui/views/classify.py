@@ -255,4 +255,3 @@ def render() -> None:
         if st.button("Clear session log"):
             st.session_state["scan_log"] = []
             st.rerun()
-
